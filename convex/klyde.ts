@@ -10,6 +10,7 @@ import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { thumbnailUrl } from "./thumbnails";
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
+import type { suggestPrice } from "./klydePricing";
 import type { Doc } from "./_generated/dataModel";
 import { requireAnyCrmPermission, requireCrmPermission } from "./lib";
 import { esc, resendSend } from "./emails";
@@ -793,6 +794,76 @@ export const advanceWorkflow = mutation({
             : undefined,
       updatedAt: now,
     });
+    // Même vente : un seul colis, une seule acceptation — les autres articles du panier suivent.
+    if (item.saleBundleId && (status === "envoye" || status === "gagne")) {
+      const siblings = await ctx.db.query("klydeItems").withIndex("by_saleBundle", q => q.eq("saleBundleId", item.saleBundleId)).collect();
+      for (const sibling of siblings) {
+        if (sibling._id === id || workflowRank(sibling.status) >= workflowRank(status)) continue;
+        await ctx.db.patch(sibling._id, {
+          status,
+          trackingNotes: cleanOptional(sibling.trackingNotes) ?? item.trackingNotes,
+          saleRecordedAt: sibling.saleRecordedAt ?? sibling.soldAt ?? now,
+          updatedAt: now,
+        });
+      }
+    }
+  },
+});
+
+/**
+ * « Même vente » : une personne achète plusieurs articles dans un seul panier.
+ * Le montant encaissé est réparti sur les articles au prorata de leur prix
+ * affiché (à parts égales s'il en manque un), au centime près ; tous passent
+ * « Vendu » ensemble et avanceront ensemble (expédition, acceptation).
+ */
+export const recordBundleSale = mutation({
+  args: { ids: v.array(v.id("klydeItems")), total: v.number(), viewsAtSale: v.optional(v.number()) },
+  handler: async (ctx, { ids, total, viewsAtSale }) => {
+    await requireCrmPermission(ctx, "klyde:stock", "update");
+    const unique = [...new Set(ids)];
+    if (unique.length < 2 || unique.length > 30) throw new Error("Sélectionnez de 2 à 30 articles vendus ensemble.");
+    const amount = normalizePrice(total);
+    if (!amount || amount <= 0) throw new Error("Indiquez le prix du panier.");
+    const items = await Promise.all(unique.map(id => ctx.db.get(id)));
+    for (const item of items) {
+      if (!item) throw new Error("Un article sélectionné n'existe plus.");
+      if (item.archivedAt !== undefined) throw new Error(`« ${item.title} » est archivé.`);
+      if (workflowRank(item.status) >= workflowRank("en_cours_envoi")) throw new Error(`« ${item.title} » est déjà vendu.`);
+    }
+    const rows = items as Doc<"klydeItems">[];
+    // Répartition au centime : prorata du prix affiché, reste distribué aux plus grandes parts.
+    const weights = rows.every(item => item.price && item.price > 0) ? rows.map(item => item.price!) : rows.map(() => 1);
+    const weightSum = weights.reduce((sum, weight) => sum + weight, 0);
+    const totalCents = Math.round(amount * 100);
+    const raw = weights.map(weight => (totalCents * weight) / weightSum);
+    const cents = raw.map(Math.floor);
+    let rest = totalCents - cents.reduce((sum, value) => sum + value, 0);
+    raw.map((value, index) => ({ index, fraction: value - Math.floor(value) })).sort((a, b) => b.fraction - a.fraction).forEach(({ index }) => { if (rest > 0) { cents[index]! += 1; rest -= 1; } });
+    const now = Date.now();
+    const bundleId = `V${now.toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    for (const [index, item] of rows.entries()) {
+      await ctx.db.patch(item._id, {
+        status: "en_cours_envoi",
+        actualSalePrice: cents[index]! / 100,
+        viewsAtSale: viewsAtSale !== undefined && Number.isFinite(viewsAtSale) ? Math.max(0, Math.round(viewsAtSale)) : item.viewsAtSale,
+        saleRecordedAt: item.saleRecordedAt ?? now,
+        saleBundleId: bundleId,
+        saleBundleTotal: amount,
+        updatedAt: now,
+      });
+    }
+    return { bundleId, shares: rows.map((item, index) => ({ id: item._id, price: cents[index]! / 100 })) };
+  },
+});
+
+/** Sépare une « même vente » : les articles gardent leur prix réparti mais redeviennent indépendants. */
+export const splitBundleSale = mutation({
+  args: { bundleId: v.string() },
+  handler: async (ctx, { bundleId }) => {
+    await requireCrmPermission(ctx, "klyde:stock", "update");
+    const rows = await ctx.db.query("klydeItems").withIndex("by_saleBundle", q => q.eq("saleBundleId", bundleId)).collect();
+    const now = Date.now();
+    for (const item of rows) await ctx.db.patch(item._id, { saleBundleId: undefined, saleBundleTotal: undefined, updatedAt: now });
   },
 });
 
@@ -1221,7 +1292,7 @@ export const analyzePhotos = action({
     extraDetails: v.optional(v.string()),
     outlet: v.optional(v.union(v.literal("klyd"), v.literal("mobifrip"))),
   },
-  handler: async (ctx, { storageIds, extraDetails, outlet }) => {
+  handler: async (ctx, { storageIds, extraDetails, outlet }): Promise<ReturnType<typeof sanitizeAnalysis>> => {
     await ctx.runQuery(internal.klyde.assertCanAnalyze, {});
     if (storageIds.length === 0) throw new Error("Aucune photo à analyser.");
 
@@ -1282,7 +1353,16 @@ ${extraDetails?.trim() ? `Contexte fourni par l'utilisateur: ${extraDetails.trim
       ],
     });
 
-    return sanitizeAnalysis(result);
+    const analysis = sanitizeAnalysis(result);
+    // Prix orienté par les ventes réelles d'articles similaires (même catégorie, même matière).
+    const guide: ReturnType<typeof suggestPrice> = await ctx.runQuery(internal.klydePricing.priceSuggestionInternal, {
+      category: analysis.category ?? undefined, subcategory: analysis.subcategory ?? undefined, subsubcategory: analysis.subsubcategory ?? undefined, material: analysis.material ?? undefined, condition: analysis.condition ?? undefined,
+    });
+    if (guide) {
+      const note = `Prix calé sur ${guide.count} vente${guide.count > 1 ? "s" : ""} de « ${guide.label}${guide.fibre ? ` en ${guide.fibre}` : ""} » (${guide.low}–${guide.high} €${guide.condition ? `, ${guide.condition.median} € en ${guide.condition.condition.toLocaleLowerCase("fr-FR")}` : `, médiane ${guide.median} €`}).`;
+      return { ...analysis, price: guide.suggested, aiNotes: [note, analysis.aiNotes].filter(Boolean).join(" ") };
+    }
+    return analysis;
   },
 });
 

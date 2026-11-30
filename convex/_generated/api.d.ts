@@ -50,6 +50,7 @@ import type * as klyde from "../klyde.js";
 import type * as klydeCustomers from "../klydeCustomers.js";
 import type * as klydeGmail from "../klydeGmail.js";
 import type * as klydeInvoices from "../klydeInvoices.js";
+import type * as klydePricing from "../klydePricing.js";
 import type * as klydeReports from "../klydeReports.js";
 import type * as klydeTaxonomy from "../klydeTaxonomy.js";
 import type * as leaves from "../leaves.js";
@@ -154,6 +155,7 @@ declare const fullApi: ApiFromModules<{
   klydeCustomers: typeof klydeCustomers;
   klydeGmail: typeof klydeGmail;
   klydeInvoices: typeof klydeInvoices;
+  klydePricing: typeof klydePricing;
   klydeReports: typeof klydeReports;
   klydeTaxonomy: typeof klydeTaxonomy;
   leaves: typeof leaves;

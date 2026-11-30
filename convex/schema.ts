@@ -2173,6 +2173,13 @@ export default defineSchema(
     actualSalePrice: v.optional(v.number()),
     /** Nombre de vues affiché par Vinted au moment où l'article est vendu. */
     viewsAtSale: v.optional(v.number()),
+    /**
+     * « Même vente » : plusieurs articles achetés par la même personne, dans un
+     * seul panier. Le prix du panier est réparti sur les articles
+     * (`actualSalePrice`) ; `saleBundleTotal` garde le montant encaissé.
+     */
+    saleBundleId: v.optional(v.string()),
+    saleBundleTotal: v.optional(v.number()),
     parcelSize: v.optional(v.string()),
     gender: v.optional(v.string()),
     style: v.optional(v.string()),
@@ -2257,7 +2264,8 @@ export default defineSchema(
     .index("by_createdAt", ["createdAt"])
     .index("by_sku", ["sku"])
     .index("by_boutiquePublished", ["publishedOnBoutique"])
-    .index("by_featured", ["featured"]),
+    .index("by_featured", ["featured"])
+    .index("by_saleBundle", ["saleBundleId"]),
 
   /**
    * Mode vacances de Klyd : la boutique Vinted tourne au ralenti.
