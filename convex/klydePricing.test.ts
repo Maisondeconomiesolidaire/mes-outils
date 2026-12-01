@@ -46,3 +46,28 @@ test("same sale: basket price split across items to the cent, shipping moves the
   expect(shipped.every(item => item!.status === "envoye" && item!.trackingNotes === "Colissimo 8A123")).toBe(true);
   await expect(admin.mutation(api.klyde.recordBundleSale, { ids: [a, b], total: 10 })).rejects.toThrow();
 });
+
+test("sale date: chosen when marking sold, kept when the price is corrected later", async () => {
+  vi.useFakeTimers(); vi.setSystemTime(new Date("2026-12-01T09:00:00Z"));
+  const { t, admin } = setup();
+  const id = await t.run(ctx => ctx.db.insert("klydeItems", { ...base, condition: "Bon état", status: "en_ligne", price: 30, actualSalePrice: 25 }));
+  await admin.mutation(api.klyde.advanceWorkflow, { id, status: "en_cours_envoi", saleDate: "2026-11-28" });
+  const day = (time?: number) => new Date(time!).toLocaleDateString("sv-SE", { timeZone: "Europe/Paris" });
+  expect(day((await t.run(ctx => ctx.db.get(id)))!.saleRecordedAt)).toBe("2026-11-28");
+  const item = (await t.run(ctx => ctx.db.get(id)))!;
+  const payload = { id, photos: [] as never[], title: item.title, description: "", category: item.category, condition: item.condition, price: 30, actualSalePrice: 27 };
+  // Correction du prix en décembre, sans toucher la date : la vente reste en novembre.
+  await t.run(async ctx => { await ctx.db.patch(id, { photos: [await ctx.storage.store(new Blob(["x"]))] }); });
+  const photos = (await t.run(ctx => ctx.db.get(id)))!.photos;
+  await admin.mutation(api.klyde.update, { ...payload, photos, saleDate: "2026-11-28" });
+  expect(day((await t.run(ctx => ctx.db.get(id)))!.saleRecordedAt)).toBe("2026-11-28");
+  // Ancienne vente sans date enregistrée : une modification ne la fait plus changer de mois.
+  await t.run(ctx => ctx.db.patch(id, { saleRecordedAt: undefined, updatedAt: Date.parse("2026-11-15T10:00:00Z") }));
+  await admin.mutation(api.klyde.update, { ...payload, photos });
+  expect(day((await t.run(ctx => ctx.db.get(id)))!.saleRecordedAt)).toBe("2026-11-15");
+  // Date corrigée à la main.
+  await admin.mutation(api.klyde.update, { ...payload, photos, saleDate: "2026-11-03" });
+  expect(day((await t.run(ctx => ctx.db.get(id)))!.saleRecordedAt)).toBe("2026-11-03");
+  await expect(admin.mutation(api.klyde.update, { ...payload, photos, saleDate: "2027-01-10" })).rejects.toThrow();
+  vi.useRealTimers();
+});

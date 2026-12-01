@@ -201,6 +201,29 @@ function truncateOnWord(text: string, limit: number) {
   return (lastBreak > limit * 0.6 ? cut.slice(0, lastBreak) : cut).trim();
 }
 
+const SOLD_STATUSES = ["en_cours_envoi", "envoye", "gagne", "vendu"];
+
+/** Jour (AAAA-MM-JJ) d'un instant, à l'heure de Paris. */
+function parisDay(time: number) {
+  return new Date(time).toLocaleDateString("sv-SE", { timeZone: "Europe/Paris" });
+}
+
+/**
+ * Date de vente saisie (AAAA-MM-JJ) → instant enregistré, à midi heure de
+ * Paris pour rester dans le bon jour et le bon mois des rapports. Garde
+ * l'instant existant s'il tombe déjà ce jour-là.
+ */
+function saleDateToTime(day: string | undefined, current: number | undefined) {
+  if (!day) return undefined;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error("Date de vente invalide.");
+  if (current !== undefined && parisDay(current) === day) return current;
+  // 11 h UTC = midi ou 13 h à Paris : toujours le jour saisi.
+  const time = Date.parse(`${day}T11:00:00Z`);
+  if (!Number.isFinite(time) || parisDay(time) !== day) throw new Error("Date de vente invalide.");
+  if (time > Date.now() + 24 * 3600_000) throw new Error("La date de vente ne peut pas être dans le futur.");
+  return time;
+}
+
 function workflowRank(status: string) {
   return {
     stock: 0,
@@ -751,8 +774,8 @@ export const updateStatus = mutation({
 
 /** Avance d'une étape dans la carte de vente et applique ses champs requis. */
 export const advanceWorkflow = mutation({
-  args: { id: v.id("klydeItems"), status: itemStatus },
-  handler: async (ctx, { id, status }) => {
+  args: { id: v.id("klydeItems"), status: itemStatus, saleDate: v.optional(v.string()) },
+  handler: async (ctx, { id, status, saleDate }) => {
     const item = await ctx.db.get(id);
     if (!item) throw new Error("Article introuvable.");
     if (workflowRank(status) <= workflowRank(item.status)) {
@@ -788,7 +811,7 @@ export const advanceWorkflow = mutation({
       vintedAt: status === "en_ligne" ? item.vintedAt ?? now : item.vintedAt,
       saleRecordedAt:
         status === "en_cours_envoi"
-          ? item.saleRecordedAt ?? now
+          ? saleDateToTime(saleDate, item.saleRecordedAt) ?? item.saleRecordedAt ?? now
           : status === "envoye" || status === "gagne"
             ? item.saleRecordedAt ?? item.soldAt ?? now
             : undefined,
@@ -876,6 +899,7 @@ export const setActualSalePrice = mutation({
     if (!item) throw new Error("Article introuvable.");
     await ctx.db.patch(id, {
       actualSalePrice: normalizePrice(actualSalePrice),
+      saleRecordedAt: item.saleRecordedAt ?? (SOLD_STATUSES.includes(item.status) ? item.soldAt ?? item.updatedAt : undefined),
       updatedAt: Date.now(),
     });
   },
@@ -1069,12 +1093,21 @@ export const update = mutation({
     quantity: v.optional(v.number()),
     aiConfidence: v.optional(v.number()),
     aiNotes: v.optional(v.string()),
+    /** Date de vente (AAAA-MM-JJ), prise en compte pour un article vendu. */
+    saleDate: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     await requireCrmPermission(ctx, "klyde:stock", "update");
     if (args.photos.length === 0) throw new Error("Ajoutez au moins une photo.");
     const existing = await ctx.db.get(args.id);
     const now = Date.now();
+    // Article vendu : la vente garde sa date (ou celle saisie). Sans date
+    // enregistrée, les rapports retombaient sur la dernière modification et une
+    // correction de prix faisait changer la vente de mois.
+    const sold = existing ? SOLD_STATUSES.includes(existing.status) || existing.saleRecordedAt !== undefined : false;
+    const saleRecordedAt = existing && sold
+      ? saleDateToTime(args.saleDate, existing.saleRecordedAt) ?? existing.saleRecordedAt ?? existing.soldAt ?? existing.updatedAt
+      : existing?.saleRecordedAt;
     // On complète la référence si elle manque encore (articles antérieurs).
     const sku = cleanOptional(args.sku) ?? (await generateKlydeReference(ctx));
     // Date Vinted : conservée si déjà en vente, initialisée à la 1re mise en
@@ -1111,6 +1144,7 @@ export const update = mutation({
       quantity: normalizeQuantity(args.quantity),
       aiConfidence: args.aiConfidence,
       aiNotes: cleanOptional(args.aiNotes),
+      saleRecordedAt,
       updatedAt: now,
     });
   },
