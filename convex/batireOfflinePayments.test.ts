@@ -131,8 +131,34 @@ test("billing address is required to order, and printed on our invoice", async (
   await expect(other.mutation(api.batire.requestOfflineCart, { customer: { ...customer, email: "autre@example.com" }, items, paymentMethod: "cash" })).rejects.toThrow(/adresse de facturation/);
   await other.mutation(api.batireDons.saveMyDonorProfile, { address: "8 place Jeanne Hachette", postalCode: "60000", city: "Beauvais" });
   await other.mutation(api.batire.requestOfflineCart, { customer: { ...customer, email: "autre@example.com" }, items, paymentMethod: "cash" });
-  const order = (await t.run(ctx => ctx.db.query("btOrders").collect())).find(row => row.userId === "sans-adresse")!;
-  await t.mutation(internal.batire.markOrderPaid, { orderId: order._id });
-  const invoice = (await t.run(ctx => ctx.db.query("btBillingDocs").collect())).find(doc => doc.orderId === order._id && doc.type === "facture");
+  const orders = (await t.run(ctx => ctx.db.query("btOrders").collect())).filter(row => row.userId === "sans-adresse");
+  for (const order of orders) await t.mutation(internal.batire.markOrderPaid, { orderId: order._id });
+  const invoice = (await t.run(ctx => ctx.db.query("btBillingDocs").collect())).find(doc => doc.type === "facture" && doc.orderIds?.includes(orders[0]!._id));
   expect(invoice?.client).toMatchObject({ address: "8 place Jeanne Hachette", postalCode: "60000", city: "Beauvais" });
+});
+
+test("one cart, one invoice: paying the whole order at once issues a single invoice listing every item", async () => {
+  const { t, client, admin, customer, items } = await fixture();
+  await client.mutation(api.batire.requestOfflineCart, { customer, items, paymentMethod: "cash" });
+  const rows = await t.run(ctx => ctx.db.query("btOrders").collect());
+  await admin.mutation(api.batire.confirmOfflinePayment, { orderId: rows[0]._id, wholePurchase: true });
+  expect((await t.run(ctx => ctx.db.query("btOrders").collect())).every(row => row.status === "payee")).toBe(true);
+  const invoices = (await t.run(ctx => ctx.db.query("btBillingDocs").collect())).filter(doc => doc.type === "facture");
+  expect(invoices).toHaveLength(1);
+  expect(invoices[0].lines.map(line => line.label)).toEqual(["Bois", "Plâtre"]);
+  expect(invoices[0].totalCents).toBe(4000);
+  // Chaque demande du panier retrouve la même facture.
+  for (const row of rows) expect((await admin.query(api.batire.orderBillingDocs, { orderId: row._id })).map(doc => doc._id)).toEqual([invoices[0]._id]);
+});
+
+test("one cart, one invoice: paid one by one, the invoice waits for the last item", async () => {
+  const { t, client, admin, customer, items } = await fixture();
+  await client.mutation(api.batire.requestOfflineCart, { customer, items, paymentMethod: "cash" });
+  const rows = await t.run(ctx => ctx.db.query("btOrders").collect());
+  await admin.mutation(api.batire.confirmOfflinePayment, { orderId: rows[0]._id });
+  expect(await t.run(ctx => ctx.db.query("btBillingDocs").collect())).toHaveLength(0);
+  await admin.mutation(api.batire.confirmOfflinePayment, { orderId: rows[1]._id });
+  const invoices = await t.run(ctx => ctx.db.query("btBillingDocs").collect());
+  expect(invoices).toHaveLength(1);
+  expect(invoices[0].orderIds).toEqual([rows[0]._id, rows[1]._id]);
 });

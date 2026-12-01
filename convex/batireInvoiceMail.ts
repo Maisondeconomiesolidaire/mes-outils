@@ -10,16 +10,19 @@ import type { Doc } from "./_generated/dataModel";
 import { buildBillingPdf, ISSUERS, euros } from "./lib/batireBillingPdf";
 import { bytesToBase64 } from "./emails";
 import { sendOrderInvoicesMail } from "./batireEmails";
+import { invoiceOfOrder } from "./batire";
 
 export const invoicesForOrders = internalQuery({
   args: { orderIds: v.array(v.id("btOrders")) },
   handler: async (ctx, { orderIds }) => {
-    const docs: Doc<"btBillingDocs">[] = [];
+    const docs = new Map<string, Doc<"btBillingDocs">>();
     for (const orderId of orderIds) {
-      const invoice = (await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", orderId)).collect()).find(doc => doc.type === "facture");
-      if (invoice) docs.push(invoice);
+      const order = await ctx.db.get(orderId);
+      const invoice = order ? await invoiceOfOrder(ctx, order) : null;
+      if (invoice) docs.set(invoice._id, invoice);
     }
-    return docs;
+    // Une facture de panier couvre plusieurs demandes : elle n'est jointe qu'une fois.
+    return [...docs.values()];
   },
 });
 

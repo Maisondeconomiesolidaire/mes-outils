@@ -1513,14 +1513,24 @@ export const requestOfflineCart = mutation({
 
 /** Confirmation par l'équipe uniquement après réception effective du paiement. */
 export const confirmOfflinePayment = mutation({
-  args: { orderId: v.id("btOrders") },
-  handler: async (ctx, { orderId }) => {
+  args: { orderId: v.id("btOrders"), wholePurchase: v.optional(v.boolean()) },
+  handler: async (ctx, { orderId, wholePurchase }) => {
     await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
     const order = await ctx.db.get(orderId);
-    if (!order || !order.paymentMethod || order.paymentMethod === "card" || !["reservee", "en_attente"].includes(order.status)) throw new ConvexError("Paiement différé introuvable ou déjà enregistré.");
+    const offlineUnpaid = (row: Doc<"btOrders">) => Boolean(row.paymentMethod) && row.paymentMethod !== "card" && ["reservee", "en_attente"].includes(row.status) && !row.lostAt;
+    if (!order || !offlineUnpaid(order)) throw new ConvexError("Paiement différé introuvable ou déjà enregistré.");
+    // Toute la commande (même panier) : un seul encaissement, une seule facture.
+    const others = wholePurchase ? (await purchaseSiblings(ctx, order)).filter(row => row._id !== order._id && offlineUnpaid(row)) : [];
+    for (const row of others) await ctx.runMutation(internal.batire.markOrderPaid, { orderId: row._id });
     await ctx.runMutation(internal.batire.markOrderPaid, { orderId });
   },
 });
+
+/** Demandes de la même commande (même panier), la demande elle-même comprise. */
+async function purchaseSiblings(ctx: QueryCtx, order: Doc<"btOrders">) {
+  if (!order.purchaseReference) return [order];
+  return await ctx.db.query("btOrders").withIndex("by_purchaseReference", q => q.eq("purchaseReference", order.purchaseReference)).collect();
+}
 
 /**
  * Webhook Stripe (paiement Checkout Bâtire) : la commande est confirmée même
@@ -3650,8 +3660,14 @@ export const createPickupShuttle = mutation({
 });
 
 export const updatePickup = mutation({
-  args: { orderId: v.id("btOrders"), step: v.union(v.literal("assign"), v.literal("depart"), v.literal("receive"), v.literal("ready"), v.literal("notify"), v.literal("collect")), shuttleId: v.optional(v.id("mlShuttles")), receivedQuantity: v.optional(v.number()), pickupHours: v.optional(v.string()), availableFrom: v.optional(v.string()), expectedTransferUpdatedAt: v.optional(v.number()) },
+  args: { orderId: v.id("btOrders"), step: v.union(v.literal("assign"), v.literal("depart"), v.literal("receive"), v.literal("ready"), v.literal("notify"), v.literal("collect")), shuttleId: v.optional(v.id("mlShuttles")), receivedQuantity: v.optional(v.number()), pickupHours: v.optional(v.string()), availableFrom: v.optional(v.string()), expectedTransferUpdatedAt: v.optional(v.number()), wholePurchase: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
+    if (args.wholePurchase && (args.step === "ready" || args.step === "notify" || args.step === "collect")) {
+      await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+      const order = await ctx.db.get(args.orderId);
+      if (!order) throw new ConvexError("Retrait indisponible.");
+      return await updateWholePurchase(ctx, order, args.step, args);
+    }
     await requireCrmPermission(ctx, ["assign", "depart", "receive"].includes(args.step) ? "meslogistic:demandes" : PAGE_DEMANDES, "update");
     const order = await ctx.db.get(args.orderId);
     if (!order || !["payee", "reservee"].includes(order.status) || !order.pickupLocation) throw new ConvexError("Retrait indisponible.");
@@ -3704,6 +3720,54 @@ export const updatePickup = mutation({
     }
   },
 });
+
+/**
+ * Étape appliquée à toute la commande (même panier, même lieu de retrait) :
+ * les demandes qui ne remplissent pas encore la condition de l'étape restent
+ * à traiter une par une. Un seul e-mail « disponible » liste tous les articles.
+ */
+async function updateWholePurchase(ctx: MutationCtx, order: Doc<"btOrders">, step: "ready" | "notify" | "collect", args: { availableFrom?: string; pickupHours?: string }) {
+  const open = (row: Doc<"btOrders">) => ["payee", "reservee"].includes(row.status) && !row.collectedAt && !row.lostAt && row.pickupLocation === order.pickupLocation;
+  const rows = (await purchaseSiblings(ctx, order)).filter(open);
+  if (!rows.some(row => row._id === order._id)) throw new ConvexError("Retrait indisponible.");
+  const now = Date.now();
+  if (step === "ready") {
+    if (!args.availableFrom || !/^\d{4}-\d{2}-\d{2}$/.test(args.availableFrom) || !Number.isFinite(Date.parse(args.availableFrom)) || new Date(args.availableFrom).toISOString().slice(0, 10) !== args.availableFrom) throw new ConvexError("Indiquez la date de disponibilité.");
+    let done = 0;
+    for (const row of rows) {
+      const transfer = await ctx.db.query("mlRequests").withIndex("by_orderId", q => q.eq("orderId", row._id)).first();
+      if (transfer && transfer.status !== "receptionnee") continue;
+      await ctx.db.patch(row._id, { readyAt: row.readyAt ?? now, availableFrom: args.availableFrom });
+      done += 1;
+    }
+    if (!done) throw new ConvexError("Réceptionnez la totalité du lot avant de le déclarer prêt.");
+    return { done, skipped: rows.length - done };
+  }
+  if (step === "notify") {
+    const ready = rows.filter(row => row.readyAt && row.availableFrom);
+    if (!ready.length) throw new ConvexError("Indiquez d’abord la date de disponibilité.");
+    const hours = args.pickupHours?.trim() ?? "";
+    if (!hours || hours.length > 500) throw new ConvexError("Indiquez les horaires d’ouverture du lieu de retrait.");
+    const latest = ready.map(row => row.availableFrom!).sort().at(-1)!;
+    const date = new Date(`${latest}T12:00:00`).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Europe/Paris" });
+    for (const row of ready) await ctx.db.patch(row._id, { pickupHours: hours, customerNotifiedAt: now });
+    await ctx.scheduler.runAfter(0, internal.batireEmails.sendPickupReady, {
+      to: order.customer.email, reference: ready.length > 1 ? order.purchaseReference ?? order.reference : order.pickupReference ?? order.reference,
+      title: order.materialTitle, quantity: order.quantity, unit: order.unit, location: pickupLocations[order.pickupLocation!], hours, availableFrom: date,
+      lines: ready.map(row => `${row.quantity} ${row.unit} · ${row.materialTitle}`),
+    });
+    return { done: ready.length, skipped: rows.length - ready.length };
+  }
+  const collectable = rows.filter(row => row.readyAt && !((row.paymentMethod === "cash" || row.paymentMethod === "bank_transfer") && row.status !== "payee"));
+  if (!collectable.length) throw new ConvexError("Confirmez d’abord que le lot est prêt et que le paiement est enregistré.");
+  for (const row of collectable) await ctx.db.patch(row._id, { collectedAt: now });
+  const siblings = await purchaseSiblings(ctx, order);
+  if (!siblings.some(row => row.satisfactionSentAt)) {
+    await ctx.db.patch(order._id, { satisfactionSentAt: now });
+    await ctx.scheduler.runAfter(60 * 60_000, internal.batireEmails.sendSatisfactionRequest, { to: order.customer.email, firstName: order.customer.firstName, reference: order.purchaseReference ?? order.pickupReference ?? order.reference });
+  }
+  return { done: collectable.length, skipped: rows.length - collectable.length };
+}
 
 /**
  * Demande perdue : elle quitte les demandes en cours. Un transit pas encore
@@ -4490,8 +4554,13 @@ export const orderBillingDocs = query({
   args: { orderId: v.id("btOrders") },
   handler: async (ctx, { orderId }) => {
     await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
-    const docs = await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", orderId)).order("desc").collect();
+    const own = await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", orderId)).order("desc").collect();
     const order = await ctx.db.get(orderId);
+    // Facture de panier émise depuis une autre demande de la même commande.
+    const shared = order?.purchaseReference
+      ? (await ctx.db.query("btBillingDocs").withIndex("by_purchaseReference", q => q.eq("purchaseReference", order.purchaseReference)).collect()).filter(doc => doc.orderIds?.includes(orderId) && !own.some(mine => mine._id === doc._id))
+      : [];
+    const docs = [...own, ...shared];
     return await Promise.all(docs.map(async doc => {
       const linked = doc.invoiceId ? await ctx.db.get(doc.invoiceId) : doc.sourceQuoteId ? await ctx.db.get(doc.sourceQuoteId) : null;
       return { ...doc, client: await completeClient(ctx, doc.client, { clientId: doc.clientId, userId: order?.userId }), linkedNumber: linked?.number };
@@ -4621,13 +4690,16 @@ export const PAYMENT_LABELS: Record<string, string> = { card: "Carte bancaire", 
  * montant réellement encaissé (TTC, TVA 20 %). Ne fait rien si la demande a
  * déjà la sienne.
  */
-async function ensureOrderInvoice(ctx: MutationCtx, orderId: Id<"btOrders">, createdBy = "Automatique (paiement)") {
-  const order = await ctx.db.get(orderId);
-  if (!order || order.status !== "payee") return null;
-  const existing = (await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", orderId)).collect()).find(doc => doc.type === "facture");
-  if (existing) return existing._id;
-  const material = await ctx.db.get(order.materialId);
-  const issuer = issuerOfCategory(material?.category ?? "");
+/** Facture d'une demande : la sienne, ou celle du panier qui la couvre. */
+export async function invoiceOfOrder(ctx: QueryCtx, order: Doc<"btOrders">) {
+  const own = (await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", order._id)).collect()).find(doc => doc.type === "facture");
+  if (own || !order.purchaseReference) return own ?? null;
+  return (await ctx.db.query("btBillingDocs").withIndex("by_purchaseReference", q => q.eq("purchaseReference", order.purchaseReference)).collect())
+    .find(doc => doc.type === "facture" && doc.orderIds?.includes(order._id)) ?? null;
+}
+
+/** Lignes de facture d'une demande : lot, transfert, remise du code promo. */
+function orderInvoiceLines(order: Doc<"btOrders">) {
   const fee = order.pickupFeeCents ?? 0;
   const discount = order.discountCents ?? 0;
   const goods = order.amountCents - fee + discount;
@@ -4636,10 +4708,36 @@ async function ensureOrderInvoice(ctx: MutationCtx, orderId: Id<"btOrders">, cre
   const lot = Math.round(order.quantity * unitCents) === goods
     ? { materialId: order.materialId, label: order.materialTitle, quantity: order.quantity, unit: order.unit, unitPriceCents: unitCents }
     : { materialId: order.materialId, label: `${order.materialTitle} — ${order.quantity} ${order.unit}`, quantity: 1, unit: undefined, unitPriceCents: goods };
-  const lines = [lot,
+  return [lot,
     ...(fee ? [{ materialId: undefined, label: "Transfert vers le lieu de retrait", quantity: 1, unit: undefined, unitPriceCents: fee }] : []),
     ...(discount ? [{ materialId: undefined, label: `Remise${order.promoCode ? ` · code ${order.promoCode}` : ""}`, quantity: 1, unit: undefined, unitPriceCents: -discount }] : []),
   ];
+}
+
+/** Une demande encore à régler (ni payée, ni annulée, ni perdue) retient la facture du panier. */
+const awaitingPayment = (order: Doc<"btOrders">) => (order.status === "en_attente" || order.status === "reservee") && !order.lostAt;
+
+async function ensureOrderInvoice(ctx: MutationCtx, orderId: Id<"btOrders">, createdBy = "Automatique (paiement)", force = false) {
+  const order = await ctx.db.get(orderId);
+  if (!order || order.status !== "payee") return null;
+  const existing = await invoiceOfOrder(ctx, order);
+  if (existing) return existing._id;
+  const material = await ctx.db.get(order.materialId);
+  const issuer = issuerOfCategory(material?.category ?? "");
+  // Panier : UNE facture pour toutes ses demandes chez cet émetteur, émise quand la dernière est réglée.
+  let group: Doc<"btOrders">[] = [order];
+  if (order.purchaseReference) {
+    const siblings = [];
+    for (const row of await ctx.db.query("btOrders").withIndex("by_purchaseReference", q => q.eq("purchaseReference", order.purchaseReference)).collect()) {
+      const rowMaterial = row._id === order._id ? material : await ctx.db.get(row.materialId);
+      if (issuerOfCategory(rowMaterial?.category ?? "") === issuer) siblings.push(row);
+    }
+    if (!force && siblings.some(awaitingPayment)) return null;
+    group = [];
+    for (const row of siblings) if (row.status === "payee" && !(await invoiceOfOrder(ctx, row))) group.push(row);
+    group.sort((a, b) => a._creationTime - b._creationTime);
+  }
+  const lines = group.flatMap(orderInvoiceLines);
   const now = Date.now();
   const issueDate = isoDay(now);
   const { year, seq, number } = await nextBillingNumber(ctx, issuer, "facture", issueDate);
@@ -4650,8 +4748,10 @@ async function ensureOrderInvoice(ctx: MutationCtx, orderId: Id<"btOrders">, cre
   return await ctx.db.insert("btBillingDocs", {
     type: "facture", issuer, number, year, seq, status: "payee", clientId, client, lines, vatRate: 20,
     totalCents: lines.reduce((sum, line) => sum + Math.round(line.quantity * line.unitPriceCents), 0),
-    issueDate, dueDate: issueDate, notes: `Demande Bâtire #${order.pickupReference ?? order.purchaseReference ?? order.reference}`,
-    orderId, paidAt: order.paidAt ?? now, paymentMethod: PAYMENT_LABELS[order.paymentMethod ?? "card"],
+    issueDate, dueDate: issueDate,
+    notes: group.length > 1 ? `Commande Bâtire #${order.purchaseReference} · ${group.length} articles` : `Demande Bâtire #${order.pickupReference ?? order.purchaseReference ?? order.reference}`,
+    orderId, purchaseReference: order.purchaseReference, orderIds: group.map(row => row._id),
+    paidAt: Math.max(...group.map(row => row.paidAt ?? now)), paymentMethod: PAYMENT_LABELS[order.paymentMethod ?? "card"],
     createdBy, createdAt: now, statusAt: now,
   });
 }
@@ -4664,7 +4764,7 @@ export const generateOrderInvoice = mutation({
     const actor = await requireUser(ctx);
     const order = await ctx.db.get(orderId);
     if (!order || order.status !== "payee") throw new ConvexError("La demande n’est pas payée.");
-    const id = await ensureOrderInvoice(ctx, orderId, actor.name ?? actor.email ?? actor.subject);
+    const id = await ensureOrderInvoice(ctx, orderId, actor.name ?? actor.email ?? actor.subject, true);
     if (!id) throw new ConvexError("Facture impossible à générer.");
     return id;
   },

@@ -3533,6 +3533,12 @@ export default defineSchema(
     invoiceId: v.optional(v.id("btBillingDocs")),
     /** Demande Bâtire d'origine (onglet Facturation de la popup). */
     orderId: v.optional(v.id("btOrders")),
+    /**
+     * Facture d'un panier : une seule facture pour toutes les demandes d'une
+     * même commande (`purchaseReference`) chez le même émetteur.
+     */
+    purchaseReference: v.optional(v.string()),
+    orderIds: v.optional(v.array(v.id("btOrders"))),
     /** Dernier envoi du PDF au client par email. */
     sentAt: v.optional(v.number()),
     sentTo: v.optional(v.string()),
@@ -3544,6 +3550,7 @@ export default defineSchema(
   })
     .index("by_type", ["type"])
     .index("by_orderId", ["orderId"])
+    .index("by_purchaseReference", ["purchaseReference"])
     .index("by_issuer_type_year_seq", ["issuer", "type", "year", "seq"]),
 
   /** Emplacements de stockage Bâtire (« allée B3 »…), rattachés à un lieu. */
