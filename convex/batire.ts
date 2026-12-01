@@ -1291,6 +1291,8 @@ export const startCheckout = action({
       {
         ...(vatRate ? { "line_items[0][tax_rates][0]": vatRate } : {}),
         mode: "payment",
+        // Carte uniquement : pas de Stripe Link, qui reproposait sur l'appareil de caisse la carte d'un client précédent.
+        "payment_method_types[0]": "card",
         success_url: `${returnUrl.toString()}&status=success&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${returnUrl.toString()}&status=cancelled`,
         locale: "fr",
@@ -1434,7 +1436,7 @@ export const startCartCheckout = action({
       }
       const returnUrl = new URL(args.returnUrl);
       returnUrl.searchParams.set("provider", provider);
-      const body: Record<string, string> = { mode: "payment", success_url: `${returnUrl.toString()}&session_id={CHECKOUT_SESSION_ID}`, cancel_url: `${returnUrl.toString()}&status=cancelled`, locale: "fr", customer: await checkoutCustomer(ctx, stripeKeyForCategory(items[0]!.category), identity.subject, { ...args.customer, email }), "metadata[source]": "batire-cart", "metadata[orderIds]": orders.map((order) => order.orderId).join(","), "invoice_creation[enabled]": "true", "invoice_creation[invoice_data][metadata][source]": "batire-cart", expires_at: String(Math.floor(Date.now() / 1000) + CHECKOUT_TTL_SECONDS) };
+      const body: Record<string, string> = { mode: "payment", "payment_method_types[0]": "card", success_url: `${returnUrl.toString()}&session_id={CHECKOUT_SESSION_ID}`, cancel_url: `${returnUrl.toString()}&status=cancelled`, locale: "fr", customer: await checkoutCustomer(ctx, stripeKeyForCategory(items[0]!.category), identity.subject, { ...args.customer, email }), "metadata[source]": "batire-cart", "metadata[orderIds]": orders.map((order) => order.orderId).join(","), "invoice_creation[enabled]": "true", "invoice_creation[invoice_data][metadata][source]": "batire-cart", expires_at: String(Math.floor(Date.now() / 1000) + CHECKOUT_TTL_SECONDS) };
       orders.filter(order => order.amountCents - order.pickupFeeCents > 0).forEach((order, index) => {
         body[`line_items[${index}][quantity]`] = "1";
         body[`line_items[${index}][price_data][currency]`] = "eur";
