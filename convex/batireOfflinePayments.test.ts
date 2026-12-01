@@ -116,6 +116,11 @@ test("a delivery request keeps one card and independent statuses for its materia
   await client.mutation(api.batire.requestHomeDelivery, { customer, address: "Beauvais", items: items.map(({ materialId, quantity }) => ({ materialId, quantity })) });
   const request = (await admin.query(api.batire.listRequests, {}))[0];
   expect(request.items).toHaveLength(2);
+  // Visible aussi dans la messagerie de l'équipe, non lue.
+  const threads = await admin.query(api.batire.listThreads, {});
+  expect(threads).toHaveLength(1);
+  expect(threads[0]).toMatchObject({ unread: 1 });
+  expect(threads[0].lastMessage).toContain("Demande de devis livraison");
   await expect(client.mutation(api.batire.updateRequestItemOutcome, { id: request._id, index: 0, outcome: "gagnee" })).rejects.toThrow();
   await admin.mutation(api.batire.updateRequestItemOutcome, { id: request._id, index: 0, outcome: "en_cours" });
   await admin.mutation(api.batire.updateRequestItemOutcome, { id: request._id, index: 1, outcome: "gagnee" });

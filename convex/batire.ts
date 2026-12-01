@@ -1670,6 +1670,22 @@ export const requestHomeDelivery = mutation({
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
+    // La demande ouvre aussi un fil dans la messagerie : l'équipe y répond (devis, créneau), le client le retrouve dans « Ma messagerie ».
+    const now = Date.now();
+    const clientName = `${args.customer.firstName} ${args.customer.lastName}`.trim() || (identity.name ?? "Client");
+    await ctx.db.insert("btMessages", {
+      materialId: items[0]!.materialId,
+      materialTitle: items.length > 1 ? `${items[0]!.title} (+${items.length - 1})` : items[0]!.title,
+      clientId: identity.subject,
+      clientName,
+      clientEmail: args.customer.email.trim().toLowerCase(),
+      body: `Demande de devis livraison ${reference}\n${items.map(item => `• ${item.quantity} ${item.unit} · ${item.title}`).join("\n")}\nAdresse : ${args.address.trim()}${args.paymentMethod ? `\nPaiement souhaité : ${PAYMENT_LABELS[args.paymentMethod]}` : ""}`,
+      fromStaff: false,
+      authorName: clientName,
+      readByStaff: false,
+      readByClient: true,
+      createdAt: now,
+    });
     await ctx.scheduler.runAfter(0, internal.batireEmails.sendTeamNewRequest, {
       kind: "Demande de devis livraison",
       reference,
